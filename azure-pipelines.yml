@@ -1,0 +1,87 @@
+# Run the pipeline when changes are pushed to main.
+trigger:
+- main
+
+# Shared values used by the build and deployment stages.
+variables:
+  # Azure Resource Manager service connection created in Azure DevOps.
+  azureServiceConnectionId: 'f37a8e3e-06f4-4744-9fb7-c3e1653b8248'
+
+  # Azure App Service name.
+  webAppName: 'pyapp'
+
+  # Microsoft-hosted Linux build agent.
+  vmImageName: 'ubuntu-latest'
+
+  # Create this Azure DevOps environment and add an approval check before deployment.
+  environmentName: 'python-production'
+
+  # Repository root, where app.py and requirements.txt are located.
+  projectRoot: '$(System.DefaultWorkingDirectory)'
+
+  # Python version used for build and tests.
+  pythonVersion: '3.11'
+
+stages:
+# Install dependencies, run tests, and package the application.
+- stage: Build
+  displayName: Build and test
+  jobs:
+  - job: BuildJob
+    pool:
+      vmImage: $(vmImageName)
+    steps:
+    # Select the Python version for this job.
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '$(pythonVersion)'
+      displayName: Use Python
+
+    # Install dependencies from requirements.txt and run the test suite.
+    - script: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pytest -q
+      workingDirectory: $(projectRoot)
+      displayName: Install dependencies and run tests
+
+    # Zip the repository contents for deployment.
+    - task: ArchiveFiles@2
+      displayName: Archive app
+      inputs:
+        rootFolderOrFile: '$(projectRoot)'
+        includeRootFolder: false
+        archiveType: zip
+        archiveFile: '$(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip'
+        replaceExistingArchive: true
+
+    # Publish the zip so the deployment stage can download it.
+    - upload: '$(Build.ArtifactStagingDirectory)/$(Build.BuildId).zip'
+      artifact: drop
+      displayName: Upload package
+
+# Deploy only when the build and tests succeed.
+- stage: Deploy
+  displayName: Deploy Web App
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+  - deployment: DeploymentJob
+    pool:
+      vmImage: $(vmImageName)
+
+    # Add an approval check to this environment before the first deployment.
+    environment: $(environmentName)
+
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          # Deploy the package directly to the Linux Azure App Service.
+          - task: AzureWebApp@1
+            displayName: Deploy to Azure Linux Web App
+            inputs:
+              azureSubscription: '$(azureServiceConnectionId)'
+              appType: webAppLinux
+              appName: '$(webAppName)'
+              package: '$(Pipeline.Workspace)/drop/$(Build.BuildId).zip'
